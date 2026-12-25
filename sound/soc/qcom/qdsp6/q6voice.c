@@ -28,9 +28,11 @@ struct q6voice_path {
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
 	u32 tx_topo, rx_topo;
-	/* RX gain (Q14) and volume step; untouched on the DSP until set */
+	/*
+	 * RX gain (Q14) and volume step of the running call. They are only sent
+	 * when written during a call, never while starting it.
+	 */
 	int rx_gain, rx_step;
-	bool rx_gain_set, rx_step_set;
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -138,11 +140,6 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto start_err;
 	}
 
-	if (p->rx_gain_set)
-		q6voice_apply_rx_gain(p, false);
-	if (p->rx_step_set)
-		q6voice_apply_rx_gain(p, true);
-
 	return ret;
 
 start_err:
@@ -200,6 +197,10 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
+
+	/* The next session starts at unity gain */
+	p->rx_gain = 16384;
+	p->rx_step = 0;
 
 	ret = q6mvm_start(mvm, false);
 	if (ret)
@@ -342,15 +343,16 @@ int q6voice_set_rx_gain(struct q6voice *v, enum q6voice_path_type path, bool ste
 	int ret = 0;
 
 	mutex_lock(&p->lock);
-	if (step) {
-		p->rx_step = val;
-		p->rx_step_set = true;
-	} else {
-		p->rx_gain = val;
-		p->rx_gain_set = true;
+	if (!p->runtime || p->runtime->started != 3) {
+		ret = -ENODEV;
+		goto out;
 	}
-	if (p->runtime && p->runtime->started == 3)
-		ret = q6voice_apply_rx_gain(p, step);
+	if (step)
+		p->rx_step = val;
+	else
+		p->rx_gain = val;
+	ret = q6voice_apply_rx_gain(p, step);
+out:
 	mutex_unlock(&p->lock);
 
 	return ret;
