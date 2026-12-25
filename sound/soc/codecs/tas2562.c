@@ -56,7 +56,16 @@ struct tas2562_data {
 	int model_id;
 	bool dac_powered;
 	bool unmuted;
+	/* Serializes power writes with the fault check */
+	struct mutex pwr_lock;
+	struct delayed_work fault_work;
+	unsigned int recoveries;
+	bool first_check;
 };
+
+#define TAS2562_FAULT_FIRST_MS		40
+#define TAS2562_FAULT_POLL_MS		250
+#define TAS2562_MAX_RECOVERIES		10
 
 enum tas256x_model {
 	TAS2562,
@@ -358,6 +367,7 @@ static int tas2562_update_pwr_ctrl(struct tas2562_data *tas2562)
 	unsigned int val;
 	int ret;
 
+	mutex_lock(&tas2562->pwr_lock);
 	if (tas2562->dac_powered)
 		val = tas2562->unmuted ?
 			TAS2562_ACTIVE : TAS2562_MUTE;
@@ -366,10 +376,73 @@ static int tas2562_update_pwr_ctrl(struct tas2562_data *tas2562)
 
 	ret = snd_soc_component_update_bits(component, TAS2562_PWR_CTRL,
 					    TAS2562_MODE_MASK, val);
-	if (ret < 0)
-		return ret;
+	if (ret >= 0 && val == TAS2562_ACTIVE) {
+		tas2562->recoveries = 0;
+		tas2562->first_check = true;
+		mod_delayed_work(system_wq, &tas2562->fault_work,
+				 msecs_to_jiffies(TAS2562_FAULT_FIRST_MS));
+	}
+	mutex_unlock(&tas2562->pwr_lock);
 
-	return 0;
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * The amplifier shuts itself down on a fault and stays silent. The register
+ * cache still says it is active, so nothing would ever power it up again.
+ */
+static void tas2562_fault_work(struct work_struct *work)
+{
+	struct tas2562_data *tas2562 = container_of(to_delayed_work(work),
+						    struct tas2562_data, fault_work);
+	struct regmap *map = tas2562->regmap;
+	unsigned int hw, ltch0, ltch1, cached, dvc, pb;
+
+	mutex_lock(&tas2562->pwr_lock);
+	if (!tas2562->dac_powered || !tas2562->unmuted)
+		goto out;
+
+	if (regmap_read_bypassed(map, TAS2562_PWR_CTRL, &hw) ||
+	    regmap_read_bypassed(map, TAS2562_INT_LTCH0, &ltch0) ||
+	    regmap_read_bypassed(map, TAS2562_INT_LTCH1, &ltch1) ||
+	    regmap_read_bypassed(map, TAS2562_PB_CFG1, &pb) ||
+	    regmap_read_bypassed(map, TAS2562_DVC_CFG1, &dvc))
+		goto out;
+
+	if (tas2562->first_check)
+		dev_info(tas2562->dev, "on: pwr %#x latched %#x %#x pb %#x dvc %#x\n",
+			 hw, ltch0, ltch1, pb, dvc);
+	tas2562->first_check = false;
+
+	if ((hw & TAS2562_MODE_MASK) != TAS2562_ACTIVE) {
+		/* Over-current or over-temperature: a single retry, no more */
+		if (tas2562->recoveries >= ((ltch0 & (TAS2562_INT0_OC | TAS2562_INT0_OT)) ?
+					    1 : TAS2562_MAX_RECOVERIES)) {
+			dev_err(tas2562->dev, "fault %#x %#x persists, leaving amplifier off\n",
+				ltch0, ltch1);
+			goto out;
+		}
+		tas2562->recoveries++;
+		dev_warn(tas2562->dev, "shut down by itself: pwr %#x latched %#x %#x, recovery %u\n",
+			 hw, ltch0, ltch1, tas2562->recoveries);
+		regmap_update_bits(map, TAS2562_INT_CFG, TAS2562_INT_CLR_LTCH,
+				   TAS2562_INT_CLR_LTCH);
+		regmap_update_bits(map, TAS2562_INT_CFG, TAS2562_INT_CLR_LTCH, 0);
+		if (!regmap_read(map, TAS2562_PWR_CTRL, &cached))
+			regmap_write(map, TAS2562_PWR_CTRL, cached);
+	}
+
+	mod_delayed_work(system_wq, &tas2562->fault_work,
+			 msecs_to_jiffies(TAS2562_FAULT_POLL_MS));
+out:
+	mutex_unlock(&tas2562->pwr_lock);
+}
+
+static void tas2562_cancel_fault_work(void *data)
+{
+	struct tas2562_data *tas2562 = data;
+
+	cancel_delayed_work_sync(&tas2562->fault_work);
 }
 
 static int tas2562_mute(struct snd_soc_dai *dai, int mute, int direction)
@@ -761,6 +834,12 @@ static int tas2562_probe(struct i2c_client *client)
 	}
 
 	dev_set_drvdata(&client->dev, data);
+
+	mutex_init(&data->pwr_lock);
+	INIT_DELAYED_WORK(&data->fault_work, tas2562_fault_work);
+	ret = devm_add_action(dev, tas2562_cancel_fault_work, data);
+	if (ret)
+		return ret;
 
 	if (data->model_id == TAS2110)
 		return devm_snd_soc_register_component(dev,
