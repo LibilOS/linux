@@ -169,6 +169,9 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 		q6voice_set_port(v, path, capture, 0);
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+	/* The new back end is running by now */
+	if (!capture)
+		q6voice_update_rx_port(v, path);
 	return 1;
 }
 

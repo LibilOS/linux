@@ -27,6 +27,8 @@ struct q6voice_path {
 
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
+	/* Port the running CVP session was created with */
+	int active_rx_port;
 	u32 tx_topo, rx_topo;
 	/*
 	 * RX gain (Q14) and volume step of the running call. They are only sent
@@ -120,6 +122,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 		if (IS_ERR(cvp))
 			return PTR_ERR(cvp);
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
+		p->active_rx_port = p->rx_port;
 	}
 
 	ret = q6cvp_enable(cvp, true);
@@ -206,6 +209,10 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	if (ret)
 		dev_err(dev, "failed to stop voice: %d\n", ret);
 
+	/* A failed reroute leaves no CVP session behind */
+	if (!cvp)
+		return;
+
 	ret = q6mvm_attach(mvm, cvp, false);
 	if (ret)
 		dev_err(dev, "failed to detach cvp from mvm: %d\n", ret);
@@ -214,6 +221,46 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	if (ret)
 		dev_err(dev, "failed to disable cvp: %d\n", ret);
 }
+
+/*
+ * The CVP session is bound to its AFE ports, so moving a running call to
+ * another output needs a new one. The MVM session, and the call, stay up.
+ */
+static int q6voice_path_reroute(struct q6voice_path *p)
+{
+	struct q6voice_session **cvp = &p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+
+	q6voice_path_stop(p);
+	q6voice_session_release(*cvp);
+	*cvp = NULL;
+
+	return q6voice_path_start(p);
+}
+
+int q6voice_update_rx_port(struct q6voice *v, enum q6voice_path_type path)
+{
+	struct q6voice_path *p = &v->paths[path];
+	int old, ret = 0;
+
+	mutex_lock(&p->lock);
+	old = p->active_rx_port;
+	if (!p->runtime || p->runtime->started != 3 || !p->rx_port ||
+	    p->rx_port == old || !p->runtime->sessions[Q6VOICE_SERVICE_CVP])
+		goto out;
+
+	ret = q6voice_path_reroute(p);
+	if (ret)
+		dev_err(v->dev, "failed to move path %d to port %d: %d\n",
+			path, p->rx_port, ret);
+	else
+		dev_info(v->dev, "path %d moved from port %d to %d\n",
+			 path, old, p->rx_port);
+out:
+	mutex_unlock(&p->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_update_rx_port);
 
 static void q6voice_path_destroy(struct q6voice_path *p)
 {
