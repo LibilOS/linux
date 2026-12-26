@@ -43,6 +43,12 @@
 /* Below this, the battery is neither charging nor discharging */
 #define QG_CHARGING_MIN_UA		20000
 
+/*
+ * The charger holds the battery at its maximum voltage and the ADC may read
+ * slightly above it, so only report an overvoltage beyond this margin.
+ */
+#define QG_OVERVOLTAGE_MARGIN_UV	40000
+
 /* Status registers */
 #define QG_STATUS1			0x08
 #define  QG_STATUS1_BATT_PRESENT	BIT(0)
@@ -642,7 +648,8 @@ static int qg_get_health(struct qcom_qg *qg, int *health)
 	if (info && qg->vbat_uv) {
 		if (qg->vbat_uv < info->voltage_min_design_uv)
 			*health = POWER_SUPPLY_HEALTH_DEAD;
-		else if (qg->vbat_uv > info->voltage_max_design_uv)
+		else if (qg->vbat_uv >= info->voltage_max_design_uv +
+					QG_OVERVOLTAGE_MARGIN_UV)
 			*health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 	}
 
@@ -707,10 +714,13 @@ static int qg_get_status(struct qcom_qg *qg, struct power_supply *psy, int *stat
 		return 0;
 	}
 
+	/* Without a described supplier, any online supply will do */
 	ret = power_supply_am_i_supplied(psy);
-	if (ret < 0 && ret != -ENODEV)
+	if (ret == -ENODEV || !ret)
+		ret = power_supply_is_system_supplied();
+	if (ret < 0)
 		return ret;
-	if (ret <= 0 || ibat_ua < -QG_CHARGING_MIN_UA) {
+	if (!ret || ibat_ua < -QG_CHARGING_MIN_UA) {
 		*status = POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 	}
