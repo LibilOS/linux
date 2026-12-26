@@ -8,6 +8,8 @@
  *
  */
 
+#include <linux/cleanup.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
@@ -109,10 +111,10 @@ static int ft8756_spi_write(void *dev, const void *data, size_t len)
     int ret;
     u32 datalen = len - 1;
     u32 txlen = 0;
-    u8 *txBuf = devm_kzalloc(dev, len + 9, GFP_KERNEL);
+    u8 *txBuf __free(kfree) = kzalloc(len + 9, GFP_KERNEL);
     if (!txBuf)
 		return -ENOMEM;
-    u8 *rxBuf = devm_kzalloc(dev, len + 9, GFP_KERNEL);
+    u8 *rxBuf __free(kfree) = kzalloc(len + 9, GFP_KERNEL);
     if (!rxBuf)
 		return -ENOMEM;
 
@@ -165,10 +167,10 @@ static int ft8756_spi_read(void *dev, const void *reg_buf, size_t reg_size, void
 	struct spi_device *spi = to_spi_device((struct device *)dev);
     int ret, i, j;
     u32 txlen = 0;
-    u8 *txBuf = devm_kzalloc(dev, 4, GFP_KERNEL);
+    u8 *txBuf __free(kfree) = kzalloc(val_size + 9, GFP_KERNEL);
     if (!txBuf)
 		return -ENOMEM;
-    u8 *rxBuf = devm_kzalloc(dev, val_size + 9, GFP_KERNEL);
+    u8 *rxBuf __free(kfree) = kzalloc(val_size + 9, GFP_KERNEL);
     if (!rxBuf)
 		return -ENOMEM;
     u32 dp = 0;
@@ -203,6 +205,7 @@ static int ft8756_spi_read(void *dev, const void *reg_buf, size_t reg_size, void
         if ((rxBuf[3] & 0xA0) == 0) {
             memcpy(val_buf, &rxBuf[dp], val_size);
             if(txBuf[1] & DATA_CRC_EN) {
+                crc = 0xFFFF;
                 for(j = 0; j < (txlen - dp - 2); j++) {
                     crc ^= rxBuf[dp + j];
                     for(u8 k = 0; k < 8; k++)
