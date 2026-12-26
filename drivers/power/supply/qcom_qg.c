@@ -29,15 +29,21 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/timekeeping.h>
+#include <linux/workqueue.h>
+#include <linux/devm-helpers.h>
 
 /* Peripheral type register */
 #define QG_PERPH_TYPE			0x04
 #define QG_PERPH_TYPE_VALUE		0x0D
 
-/* Status registers */
+/* The peripheral subtype tells the range of the current ADC */
+#define QG_PERPH_SUBTYPE		0x05
+#define QG_PERPH_SUBTYPE_IBAT_5A	0x03
+
 /* Below this, the battery is neither charging nor discharging */
 #define QG_CHARGING_MIN_UA		20000
 
+/* Status registers */
 #define QG_STATUS1			0x08
 #define  QG_STATUS1_BATT_PRESENT	BIT(0)
 
@@ -79,11 +85,130 @@
 
 /* SDAM (shared direct access memory) offsets */
 #define QG_SDAM_VALID_OFFSET		0x46	/* 1-byte validity marker */
+#define QG_SDAM_SOC_OFFSET		0x47	/* 1-byte, percent */
+#define QG_SDAM_OCV_OFFSET		0x4C	/* 4-byte, uV */
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68	/* 2-byte, mAh */
 
 #define QG_OCV_STALE_SECS		180
-/* Without a fresh OCV, let the reported capacity move 1% in this time */
-#define QG_CAP_STEP_SECS		30
+#define QG_GAUGE_PERIOD_SECS		10
+/* A longer sleep leaves the battery rested: its OCV is better than the count */
+#define QG_LONG_SLEEP_SECS		1800
+/* Trust the saved capacity if the power-on OCV agrees within this */
+#define QG_SAVED_CAP_TOLERANCE		12
+
+/* --- gauge begin --- */
+/* The reported capacity moves at most 1% in this time */
+#define QG_CAP_STEP_SECS		20
+/* The loaded voltage is only a good OCV estimate after resting this long */
+#define QG_REST_UA			200000
+#define QG_REST_SECS			600
+/* Time constants of the corrections */
+#define QG_REST_TAU_SECS		600
+#define QG_EMPTY_TAU_SECS		120
+#define QG_FULL_TAU_SECS		60
+#define QG_EMPTY_CAP			5
+#define QG_EMPTY_MARGIN_UV		50000
+/* The OCV estimate is too pessimistic above this current */
+#define QG_HEAVY_UA			1500000
+/* At rest, an error this big is corrected even if it looks odd */
+#define QG_REST_ERROR			3
+#define QG_FULL_MARGIN_UV		60000
+
+struct qg_gauge {
+	s64 full_uas;		/* full charge, uA * s */
+	s64 charge_uas;		/* counted charge, uA * s */
+	int rest_secs;
+	int step_secs;
+	int cap;		/* reported capacity */
+	bool full;
+};
+
+struct qg_sample {
+	int dt;			/* seconds since the previous sample */
+	int vbat_uv;
+	int ibat_ua;		/* positive while charging */
+	int ocv_cap;		/* capacity for the estimated OCV, or -1 */
+	int vmin_uv;
+	int vmax_uv;
+};
+
+static void qg_gauge_pull(struct qg_gauge *g, int cap, int dt, int tau)
+{
+	s64 target = div_s64(g->full_uas * cap, 100);
+
+	g->charge_uas += div_s64((target - g->charge_uas) * min(dt, tau), tau);
+}
+
+static int qg_gauge_raw_cap(const struct qg_gauge *g)
+{
+	return clamp((int)div64_s64(g->charge_uas * 100 + g->full_uas / 2,
+				    g->full_uas), 0, 100);
+}
+
+static void qg_gauge_set(struct qg_gauge *g, int cap)
+{
+	g->charge_uas = div_s64(g->full_uas * cap, 100);
+	g->cap = cap;
+	g->rest_secs = 0;
+	g->step_secs = 0;
+	g->full = false;
+}
+
+/*
+ * Count the charge that goes in and out. The voltage only corrects the count
+ * where it says something reliable: at rest, almost empty and full.
+ */
+static void qg_gauge_step(struct qg_gauge *g, const struct qg_sample *s)
+{
+	int raw;
+
+	g->charge_uas += (s64)s->ibat_ua * s->dt;
+
+	if (abs(s->ibat_ua) < QG_REST_UA)
+		g->rest_secs = min(g->rest_secs + s->dt, QG_REST_SECS);
+	else
+		g->rest_secs = 0;
+
+	/* A small current at the float voltage is the end of the charge */
+	if (s->ibat_ua > -QG_CHARGING_MIN_UA &&
+	    s->ibat_ua < div_s64(g->full_uas, 3600 * 20) &&
+	    s->vbat_uv > s->vmax_uv - QG_FULL_MARGIN_UV)
+		g->full = true;
+	else if (s->ibat_ua < -QG_CHARGING_MIN_UA)
+		g->full = false;
+
+	if (g->full)
+		qg_gauge_pull(g, 100, s->dt, QG_FULL_TAU_SECS);
+	else if (s->ocv_cap >= 0 && s->ibat_ua < 0 &&
+		 s->ocv_cap <= QG_EMPTY_CAP &&
+		 (s->ibat_ua > -QG_HEAVY_UA ||
+		  s->vbat_uv < s->vmin_uv + QG_EMPTY_MARGIN_UV) &&
+		 s->ocv_cap < qg_gauge_raw_cap(g))
+		qg_gauge_pull(g, s->ocv_cap, s->dt, QG_EMPTY_TAU_SECS);
+	else if (s->ocv_cap >= 0 && g->rest_secs >= QG_REST_SECS)
+		qg_gauge_pull(g, s->ocv_cap, s->dt, QG_REST_TAU_SECS);
+
+	g->charge_uas = clamp(g->charge_uas, 0LL, g->full_uas);
+
+	raw = qg_gauge_raw_cap(g);
+	/* 100% is only for a finished charge, 0% for an exhausted battery */
+	if (raw == 100 && !g->full && g->cap < 100)
+		raw = 99;
+	if (raw == 0 && s->vbat_uv > s->vmin_uv)
+		raw = 1;
+
+	g->step_secs = min(g->step_secs + s->dt, QG_CAP_STEP_SECS);
+	if (raw == g->cap || g->step_secs < QG_CAP_STEP_SECS)
+		return;
+	/* Do not go up while discharging nor down while charging */
+	if (((raw > g->cap && s->ibat_ua < -QG_CHARGING_MIN_UA) ||
+	     (raw < g->cap && s->ibat_ua > QG_CHARGING_MIN_UA)) &&
+	    (g->rest_secs < QG_REST_SECS || abs(raw - g->cap) < QG_REST_ERROR))
+		return;
+	g->cap += raw > g->cap ? 1 : -1;
+	g->step_secs = 0;
+}
+/* --- gauge end --- */
 
 struct qcom_qg {
 	struct device *dev;
@@ -103,8 +228,13 @@ struct qcom_qg {
 	int ibat_ua;
 	unsigned int ocv_uv;
 	time64_t ocv_time;
-	int cap;		/* last reported capacity, -1 if none */
-	time64_t cap_time;
+	int ibat_na_lsb;	/* current ADC resolution */
+
+	struct mutex gauge_lock; /* protects the gauge and gauge_time */
+	struct qg_gauge gauge;
+	time64_t gauge_time;
+	int saved_cap;
+	struct delayed_work gauge_work;
 	bool batt_present;
 };
 
@@ -113,13 +243,13 @@ static inline unsigned int qg_raw_to_uv(u16 raw)
 	return div_u64(194637ULL * raw, 1000);
 }
 
-static inline int qg_raw_to_ua(s16 raw)
+static inline int qg_raw_to_ua(struct qcom_qg *qg, s16 raw)
 {
 	/*
 	 * Hardware convention: positive = discharge, negative = charge.
 	 * Power supply class convention (ABI): positive = charge.
 	 */
-	return -div_s64(152588LL * raw, 1000);
+	return -div_s64((s64)qg->ibat_na_lsb * raw, 1000);
 }
 
 static int qg_read16(struct qcom_qg *qg, unsigned int reg, u16 *val)
@@ -202,7 +332,7 @@ static int qg_read_ibat(struct qcom_qg *qg, int *ibat_ua)
 	if (ret)
 		return ret;
 
-	*ibat_ua = qg_raw_to_ua((s16)raw);
+	*ibat_ua = qg_raw_to_ua(qg, (s16)raw);
 	return 0;
 }
 
@@ -315,86 +445,6 @@ static int qg_update_ocv(struct qcom_qg *qg)
 	return 0;
 }
 
-/*
- * The hardware only measures the OCV while the system sleeps. When the last
- * one is old, estimate it from the loaded voltage and the battery resistance.
- */
-static int qg_estimate_ocv(struct qcom_qg *qg, unsigned int *ocv_uv)
-{
-	int r_uohm = qg->batt_info->factory_internal_resistance_uohm;
-	unsigned int vbat_uv;
-	int ibat_ua, ret;
-
-	if (r_uohm <= 0)
-		return -ENODATA;
-
-	ret = qg_read_vbat(qg, &vbat_uv);
-	if (ret)
-		return ret;
-
-	ret = qg_read_ibat(qg, &ibat_ua);
-	if (ret)
-		return ret;
-
-	/* ibat is negative while discharging */
-	*ocv_uv = vbat_uv - (int)div_s64((s64)ibat_ua * r_uohm, 1000000);
-	return 0;
-}
-
-static int qg_get_capacity(struct qcom_qg *qg, int *capacity)
-{
-	unsigned int ocv_uv;
-	bool estimated = false;
-	int temp_decidegc;
-	time64_t now;
-	int cap, step, ret;
-
-	if (!qg->batt_info)
-		return -ENODATA;
-
-	/*
-	 * Without OCV, it's impossible to calculate state-of-charge.
-	 * Well, you could try, but you'd get *massive* load swings.
-	 */
-	if (!qg->ocv_uv)
-		return -ENODATA;
-
-	ret = qg_read_temperature(qg, &temp_decidegc);
-	if (ret)
-		temp_decidegc = 250; /* default 25.0 degC */
-
-	ocv_uv = qg->ocv_uv;
-	if (!qg_ocv_valid(qg) && !qg_estimate_ocv(qg, &ocv_uv))
-		estimated = true;
-
-	/* The capacity tables are looked up in whole degrees Celsius */
-	cap = power_supply_batinfo_ocv2cap(qg->batt_info, ocv_uv,
-					   temp_decidegc / 10);
-	if (cap < 0)
-		return cap;
-
-	cap = clamp(cap, 0, 100);
-	now = ktime_get_boottime_seconds();
-
-	guard(mutex)(&qg->lock);
-
-	if (estimated && qg->cap >= 0) {
-		/* Load changes make the estimate jump; follow it slowly */
-		step = min_t(time64_t, div_s64(now - qg->cap_time,
-					       QG_CAP_STEP_SECS), 100);
-		if (step > 0 || cap == qg->cap)
-			qg->cap_time = now;
-		qg->cap = clamp(cap, qg->cap - step, qg->cap + step);
-	} else {
-		qg->cap = cap;
-		qg->cap_time = now;
-	}
-
-	*capacity = qg->cap;
-
-	return 0;
-}
-
 static int qg_get_charge_full(struct qcom_qg *qg, int *charge_uah)
 {
 	u8 valid;
@@ -423,6 +473,124 @@ static int qg_get_charge_full(struct qcom_qg *qg, int *charge_uah)
 
 	*charge_uah = le16_to_cpu(raw) * 1000;
 
+	return 0;
+}
+
+static int qg_ocv_to_cap(struct qcom_qg *qg, int ocv_uv)
+{
+	int temp_decidegc, cap;
+
+	if (qg_read_temperature(qg, &temp_decidegc))
+		temp_decidegc = 250; /* default 25.0 degC */
+
+	/* The capacity tables are looked up in whole degrees Celsius */
+	cap = power_supply_batinfo_ocv2cap(qg->batt_info, ocv_uv,
+					   temp_decidegc / 10);
+	return cap < 0 ? cap : clamp(cap, 0, 100);
+}
+
+/*
+ * Keep the capacity in the PMIC, where it survives a reboot. The layout is the
+ * one of the vendor kernel, so a vendor recovery shows the right value too.
+ */
+static void qg_save_capacity(struct qcom_qg *qg, int cap, int ocv_uv)
+{
+	__le32 ocv = cpu_to_le32(ocv_uv);
+	u8 soc = cap, valid = 1;
+
+	if (!qg->sdam || cap == qg->saved_cap)
+		return;
+
+	if (nvmem_device_write(qg->sdam, QG_SDAM_SOC_OFFSET, 1, &soc) < 0 ||
+	    nvmem_device_write(qg->sdam, QG_SDAM_OCV_OFFSET, sizeof(ocv),
+			       &ocv) < 0 ||
+	    nvmem_device_write(qg->sdam, QG_SDAM_VALID_OFFSET, 1, &valid) < 0) {
+		dev_warn_once(qg->dev, "Failed to save the capacity\n");
+		return;
+	}
+	qg->saved_cap = cap;
+}
+
+static void qg_gauge_work(struct work_struct *work)
+{
+	struct qcom_qg *qg = container_of(to_delayed_work(work),
+					  struct qcom_qg, gauge_work);
+	int r_uohm = qg->batt_info->factory_internal_resistance_uohm;
+	struct qg_sample s = {
+		.vmin_uv = qg->batt_info->voltage_min_design_uv,
+		.vmax_uv = qg->batt_info->voltage_max_design_uv,
+		.ocv_cap = -1,
+	};
+	bool changed = false;
+	time64_t now;
+	int ocv_uv;
+	u16 v, i;
+
+	if (!qg->batt_present || qg_read16(qg, QG_S2_NORMAL_AVG_V, &v) ||
+	    qg_read16(qg, QG_S2_NORMAL_AVG_I, &i))
+		goto out;
+
+	s.vbat_uv = qg_raw_to_uv(v);
+	s.ibat_ua = qg_raw_to_ua(qg, (s16)i);
+	ocv_uv = s.vbat_uv;
+	if (r_uohm > 0) {
+		/* ibat is negative while discharging */
+		ocv_uv -= (int)div_s64((s64)s.ibat_ua * r_uohm, 1000000);
+		s.ocv_cap = qg_ocv_to_cap(qg, ocv_uv);
+	}
+
+	scoped_guard(mutex, &qg->gauge_lock) {
+		int cap = qg->gauge.cap;
+		bool full = qg->gauge.full;
+
+		now = ktime_get_boottime_seconds();
+		s.dt = clamp_t(time64_t, now - qg->gauge_time, 0,
+			       6 * QG_GAUGE_PERIOD_SECS);
+		qg->gauge_time = now;
+		/* The averages are not ready yet right after power on */
+		if (v) {
+			qg_gauge_step(&qg->gauge, &s);
+			qg_save_capacity(qg, qg->gauge.cap, ocv_uv);
+		}
+		changed = cap != qg->gauge.cap || full != qg->gauge.full;
+	}
+	if (changed)
+		power_supply_changed(qg->psy);
+out:
+	queue_delayed_work(system_freezable_wq, &qg->gauge_work,
+			   QG_GAUGE_PERIOD_SECS * HZ);
+}
+
+static int qg_gauge_init(struct qcom_qg *qg)
+{
+	int full_uah, design_uah = qg->batt_info->charge_full_design_uah;
+	int cap;
+	u8 saved[2];
+
+	if (design_uah <= 0)
+		return -EINVAL;
+	if (qg_get_charge_full(qg, &full_uah) || full_uah < design_uah / 2 ||
+	    full_uah > design_uah / 10 * 11)
+		full_uah = design_uah;
+	qg->gauge.full_uas = (s64)full_uah * 3600;
+
+	cap = qg_ocv_to_cap(qg, qg->ocv_uv);
+	if (cap < 0)
+		return cap;
+
+	qg->saved_cap = -1;
+	if (qg->sdam &&
+	    nvmem_device_read(qg->sdam, QG_SDAM_VALID_OFFSET, sizeof(saved),
+			      saved) == sizeof(saved) &&
+	    saved[0] == 1 && saved[1] <= 100) {
+		dev_info(qg->dev, "capacity: %d%% saved, %d%% at power on\n",
+			 saved[1], cap);
+		if (abs(saved[1] - cap) <= QG_SAVED_CAP_TOLERANCE)
+			cap = saved[1];
+	}
+
+	qg_gauge_set(&qg->gauge, cap);
+	qg->gauge_time = ktime_get_boottime_seconds();
 	return 0;
 }
 
@@ -526,13 +694,13 @@ static irqreturn_t qg_batt_missing_irq(int irq, void *data)
  */
 static int qg_get_status(struct qcom_qg *qg, struct power_supply *psy, int *status)
 {
-	int ibat_ua, capacity, ret;
+	int ibat_ua, ret;
 	u16 raw;
 
 	ret = qg_read16(qg, QG_S2_NORMAL_AVG_I, &raw);
 	if (ret)
 		return ret;
-	ibat_ua = qg_raw_to_ua((s16)raw);
+	ibat_ua = qg_raw_to_ua(qg, (s16)raw);
 
 	if (ibat_ua > QG_CHARGING_MIN_UA) {
 		*status = POWER_SUPPLY_STATUS_CHARGING;
@@ -547,10 +715,7 @@ static int qg_get_status(struct qcom_qg *qg, struct power_supply *psy, int *stat
 		return 0;
 	}
 
-	ret = qg_get_capacity(qg, &capacity);
-	if (ret)
-		return ret;
-	*status = capacity >= 99 ? POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_NOT_CHARGING;
+	*status = qg->gauge.full ? POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_NOT_CHARGING;
 	return 0;
 }
 
@@ -611,7 +776,18 @@ static int qg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		if (!qg->batt_present)
 			return -ENODATA;
-		return qg_get_capacity(qg, &val->intval);
+		if (!qg->gauge.full_uas)
+			return -ENODATA;
+		scoped_guard(mutex, &qg->gauge_lock)
+			val->intval = qg->gauge.cap;
+		return 0;
+
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+		if (!qg->batt_present || !qg->gauge.full_uas)
+			return -ENODATA;
+		scoped_guard(mutex, &qg->gauge_lock)
+			val->intval = div_s64(qg->gauge.charge_uas, 3600);
+		return 0;
 
 	case POWER_SUPPLY_PROP_TEMP:
 		if (!qg->batt_present)
@@ -664,7 +840,7 @@ static int qg_get_property(struct power_supply *psy,
 		ret = qg_read16(qg, QG_S2_NORMAL_AVG_I, &raw);
 		if (ret)
 			return ret;
-		val->intval = qg_raw_to_ua((s16)raw);
+		val->intval = qg_raw_to_ua(qg, (s16)raw);
 		return 0;
 	}
 
@@ -686,6 +862,7 @@ static enum power_supply_property qg_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_TEMP,
@@ -738,6 +915,7 @@ static int qcom_qg_probe(struct platform_device *pdev)
 
 	qg->dev = dev;
 	mutex_init(&qg->lock);
+	mutex_init(&qg->gauge_lock);
 
 	qg->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!qg->regmap)
@@ -758,6 +936,14 @@ static int qcom_qg_probe(struct platform_device *pdev)
 				     "Unexpected peripheral type: 0x%02x",
 				     perph_type);
 
+	ret = regmap_read(qg->regmap, qg->base + QG_PERPH_SUBTYPE, &perph_type);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to read peripheral subtype\n");
+	qg->ibat_na_lsb = perph_type == QG_PERPH_SUBTYPE_IBAT_5A ?
+			  152588 : 305176;
+	dev_info(dev, "current ADC subtype %u\n", perph_type);
+
 	ret = qg_read_battery_present(qg, &qg->batt_present);
 	if (ret)
 		return dev_err_probe(dev, ret,
@@ -768,7 +954,6 @@ static int qcom_qg_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "Failed to read PON OCV");
 
 	qg->ocv_time = ktime_get_seconds();
-	qg->cap = -1;
 
 	ret = qg_read_vbat(qg, &qg->vbat_uv);
 	if (ret)
@@ -809,6 +994,14 @@ static int qcom_qg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = qg_gauge_init(qg);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to start the gauge\n");
+
+	ret = devm_delayed_work_autocancel(dev, &qg->gauge_work, qg_gauge_work);
+	if (ret)
+		return ret;
+
 	ret = qg_get_optional_irq(qg, pdev, "fifo-done", qg_fifo_done_irq);
 	if (ret && ret != -ENXIO)
 		return ret;
@@ -823,6 +1016,7 @@ static int qcom_qg_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, qg);
+	queue_delayed_work(system_freezable_wq, &qg->gauge_work, HZ);
 
 	dev_dbg(dev, "QG: batt=%s OCV=%u uV VBAT=%u uV\n",
 		qg->batt_present ? "present" : "absent",
@@ -858,6 +1052,19 @@ static int qcom_qg_resume(struct device *dev)
 		qg_update_ocv(qg);
 
 	qg_read_vbat(qg, &qg->vbat_uv);
+
+	scoped_guard(mutex, &qg->gauge_lock) {
+		time64_t now = ktime_get_boottime_seconds();
+		int cap = -1;
+
+		if (now - qg->gauge_time >= QG_LONG_SLEEP_SECS &&
+		    qg_ocv_valid(qg))
+			cap = qg_ocv_to_cap(qg, qg->ocv_uv);
+		if (cap >= 0)
+			qg_gauge_set(&qg->gauge, cap);
+		/* The averages do not cover the sleep */
+		qg->gauge_time = now;
+	}
 
 	dev_dbg(qg->dev, "Resumed, OCV=%u uV VBAT=%u uV\n",
 		qg->ocv_uv, qg->vbat_uv);
