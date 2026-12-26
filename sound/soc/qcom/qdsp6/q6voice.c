@@ -28,6 +28,9 @@ struct q6voice_path {
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
 	u32 tx_topo, rx_topo;
+	/* RX gain (Q14) and volume step; untouched on the DSP until set */
+	int rx_gain, rx_step;
+	bool rx_gain_set, rx_step_set;
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -65,6 +68,22 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	q6cvp_topology_commit(cvp);
 
 	return cvp;
+}
+
+/* Not fatal: a call without the requested volume beats no call at all */
+static int q6voice_apply_rx_gain(struct q6voice_path *p, bool step)
+{
+	struct q6voice_session *cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+	int ret;
+
+	if (step)
+		ret = q6cvp_set_rx_step(cvp, p->rx_step);
+	else
+		ret = q6cvp_set_rx_gain(cvp, p->rx_gain);
+	if (ret)
+		dev_warn(p->v->dev, "failed to set rx %s: %d\n",
+			 step ? "step" : "gain", ret);
+	return ret;
 }
 
 static int q6voice_path_start(struct q6voice_path *p)
@@ -118,6 +137,11 @@ static int q6voice_path_start(struct q6voice_path *p)
 		dev_err(dev, "failed to start voice: %d\n", ret);
 		goto start_err;
 	}
+
+	if (p->rx_gain_set)
+		q6voice_apply_rx_gain(p, false);
+	if (p->rx_step_set)
+		q6voice_apply_rx_gain(p, true);
 
 	return ret;
 
@@ -270,6 +294,7 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 		p->type = path;
 		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
 		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+		p->rx_gain = 16384;
 		mutex_init(&p->lock);
 	}
 
@@ -304,6 +329,33 @@ void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		p->rx_port = index;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
+
+int q6voice_get_rx_gain(struct q6voice *v, enum q6voice_path_type path, bool step)
+{
+	return step ? v->paths[path].rx_step : v->paths[path].rx_gain;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_rx_gain);
+
+int q6voice_set_rx_gain(struct q6voice *v, enum q6voice_path_type path, bool step, int val)
+{
+	struct q6voice_path *p = &v->paths[path];
+	int ret = 0;
+
+	mutex_lock(&p->lock);
+	if (step) {
+		p->rx_step = val;
+		p->rx_step_set = true;
+	} else {
+		p->rx_gain = val;
+		p->rx_gain_set = true;
+	}
+	if (p->runtime && p->runtime->started == 3)
+		ret = q6voice_apply_rx_gain(p, step);
+	mutex_unlock(&p->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_rx_gain);
 
 u32 q6voice_get_topology(struct q6voice *v, enum q6voice_path_type path,
 			 bool capture)

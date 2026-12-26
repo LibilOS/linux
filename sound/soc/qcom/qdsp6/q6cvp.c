@@ -36,6 +36,12 @@
 
 #define VSS_ICOMMON_CMD_SET_PARAM_V2			0x0001133D
 
+#define VSS_IVOLUME_CMD_SET_STEP			0x000112C2
+#define VSS_IVOLUME_DIRECTION_RX			1
+
+#define AUDPROC_MODULE_ID_MFC				0x00010912
+#define AUDPROC_CHMIXER_PARAM_ID_COEFF			0x00010342
+
 #define VSS_MODULE_CVD_GENERIC				0x0001316E
 
 #define VSS_PARAM_VOCPROC_RX_CHANNEL_INFO		0x0001328F
@@ -122,6 +128,24 @@ struct vss_param_vocproc_dev_channel_info {
 	u8 channel_mapping[VSS_NUM_CHANNELS_MAX];
 } __packed;
 
+/* The CVP RX mixer always has a mono input; two outputs are supported. */
+struct vss_param_channel_mixer_info {
+	u32 index;
+	u16 num_output_channels;
+	u16 num_input_channels;
+	u16 out_channel_map[2];
+	u16 in_channel_map[1];
+	u16 channel_weight_coeff[2][1];
+	u16 reserved;
+} __packed;
+
+struct vss_ivolume_cmd_set_step_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u32 value;
+	u16 ramp_duration_ms;
+} __packed;
+
 struct vss_icommon_param_data {
 	u32 module_id;
 	u32 param_id;
@@ -131,6 +155,7 @@ struct vss_icommon_param_data {
 	union {
 		struct vss_param_endpoint_media_format_info media_format_info;
 		struct vss_param_vocproc_dev_channel_info channel_info;
+		struct vss_param_channel_mixer_info mixer_info;
 	};
 } __packed;
 
@@ -280,6 +305,46 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
 	return q6voice_common_send(cvp, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
+
+/* gain is Q14: 16384 is unity, 32767 is almost +6 dB */
+int q6cvp_set_rx_gain(struct q6voice_session *cvp, u16 gain)
+{
+	struct vss_icommon_cmd_set_param_v2_cmd cmd = {};
+	struct vss_param_channel_mixer_info *mix = &cmd.param_data.mixer_info;
+
+	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd, param_data.mixer_info)
+			 + sizeof(*mix);
+	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
+	cmd.mem_size = offsetof(struct vss_icommon_param_data, mixer_info) + sizeof(*mix);
+	cmd.param_data.module_id = AUDPROC_MODULE_ID_MFC;
+	cmd.param_data.param_id = AUDPROC_CHMIXER_PARAM_ID_COEFF;
+	cmd.param_data.param_size = sizeof(*mix);
+
+	mix->num_output_channels = 2;
+	mix->num_input_channels = 1;
+	mix->out_channel_map[0] = 1;
+	mix->out_channel_map[1] = 2;
+	mix->in_channel_map[0] = 1;
+	mix->channel_weight_coeff[0][0] = gain;
+	mix->channel_weight_coeff[1][0] = gain;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_rx_gain);
+
+int q6cvp_set_rx_step(struct q6voice_session *cvp, u32 step)
+{
+	struct vss_ivolume_cmd_set_step_cmd cmd = {};
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_SET_STEP;
+	cmd.direction = VSS_IVOLUME_DIRECTION_RX;
+	cmd.value = step;
+	cmd.ramp_duration_ms = 20;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_rx_step);
 
 int q6cvp_topology_commit(struct q6voice_session *cvp)
 {

@@ -232,7 +232,40 @@ static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol, struct snd_
 	return 1;
 }
 
+/* mc->shift: 0 is the linear Q14 gain, 1 is the DSP volume step */
+static int q6voice_get_rx_gain_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] =
+		q6voice_get_rx_gain(v, q6voice_get_path(mc->reg), mc->shift);
+
+	return 0;
+}
+
+static int q6voice_put_rx_gain_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	long val = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (val < 0 || val > mc->max)
+		return -EINVAL;
+
+	ret = q6voice_set_rx_gain(v, q6voice_get_path(mc->reg), mc->shift, val);
+
+	return ret ? ret : 1;
+}
+
 static const struct snd_kcontrol_new q6voice_kcontrols[] = {
+	SOC_SINGLE_EXT("VoiceMMode1 RX Gain", VOICEMMODE1, 0, 32767, 0,
+		       q6voice_get_rx_gain_kctrl, q6voice_put_rx_gain_kctrl),
+	SOC_SINGLE_EXT("VoiceMMode1 RX Step", VOICEMMODE1, 1, 15, 0,
+		       q6voice_get_rx_gain_kctrl, q6voice_put_rx_gain_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 TX Topology", VOICEMMODE1, 1, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 RX Topology", VOICEMMODE1, 0, S32_MAX, 0,
