@@ -308,7 +308,6 @@ unlock_and_return:
 }
 
 static int s5k5e9_set_fmt(struct v4l2_subdev *sd,
-			  const struct v4l2_subdev_client_info *cinfo,
 			  struct v4l2_subdev_state *state,
 			  struct v4l2_subdev_format *fmt)
 {
@@ -348,7 +347,6 @@ static int s5k5e9_set_fmt(struct v4l2_subdev *sd,
 }
 
 static int s5k5e9_get_selection(struct v4l2_subdev *sd,
-			  const struct v4l2_subdev_client_info *cinfo,
 			  struct v4l2_subdev_state *sd_state,
 			  struct v4l2_subdev_selection *sel)
 {
@@ -422,7 +420,7 @@ static int s5k5e9_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	s5k5e9_set_fmt(sd, NULL, sd_state, &fmt);
+	s5k5e9_set_fmt(sd, sd_state, &fmt);
 
 	return 0;
 }
