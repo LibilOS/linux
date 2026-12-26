@@ -45,7 +45,7 @@
 
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4450000>;
-		factory-internal-resistance-micro-ohms = <100000>;
+		factory-internal-resistance-micro-ohms = <270000>;
 
 		/* Average of the two vendor 5020 mAh profiles (ATL/NVT, Sunwoda) */
 		ocv-capacity-celsius = <0 10 25 40>;
