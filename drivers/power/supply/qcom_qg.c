@@ -35,6 +35,9 @@
 #define QG_PERPH_TYPE_VALUE		0x0D
 
 /* Status registers */
+/* Below this, the battery is neither charging nor discharging */
+#define QG_CHARGING_MIN_UA		20000
+
 #define QG_STATUS1			0x08
 #define  QG_STATUS1_BATT_PRESENT	BIT(0)
 
@@ -517,6 +520,40 @@ static irqreturn_t qg_batt_missing_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * The PMIC charger runs on its own and may not be described as a supplier,
+ * so trust the current that actually flows into the battery.
+ */
+static int qg_get_status(struct qcom_qg *qg, struct power_supply *psy, int *status)
+{
+	int ibat_ua, capacity, ret;
+	u16 raw;
+
+	ret = qg_read16(qg, QG_S2_NORMAL_AVG_I, &raw);
+	if (ret)
+		return ret;
+	ibat_ua = qg_raw_to_ua((s16)raw);
+
+	if (ibat_ua > QG_CHARGING_MIN_UA) {
+		*status = POWER_SUPPLY_STATUS_CHARGING;
+		return 0;
+	}
+
+	ret = power_supply_am_i_supplied(psy);
+	if (ret < 0 && ret != -ENODEV)
+		return ret;
+	if (ret <= 0 || ibat_ua < -QG_CHARGING_MIN_UA) {
+		*status = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
+
+	ret = qg_get_capacity(qg, &capacity);
+	if (ret)
+		return ret;
+	*status = capacity >= 99 ? POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_NOT_CHARGING;
+	return 0;
+}
+
 static int qg_get_property(struct power_supply *psy,
 			   enum power_supply_property psp,
 			   union power_supply_propval *val)
@@ -539,14 +576,7 @@ static int qg_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
 			return 0;
 		}
-		ret = power_supply_am_i_supplied(psy);
-		if (ret < 0 && ret != -ENODEV)
-			return ret;
-		if (ret > 0)
-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else
-			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		return 0;
+		return qg_get_status(qg, psy, &val->intval);
 
 	case POWER_SUPPLY_PROP_HEALTH:
 		return qg_get_health(qg, &val->intval);
