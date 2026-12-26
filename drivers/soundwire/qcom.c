@@ -12,6 +12,7 @@
 #include <linux/of_irq.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/pm_wakeirq.h>
@@ -221,6 +222,10 @@ struct qcom_swrm_ctrl {
 	u32 slave_status;
 	u32 wr_fifo_depth;
 	bool clock_stop_not_supported;
+	/* The ADSP owns the bus clocks: registers are gone once it stops */
+	bool lpass_down;
+	struct notifier_block ssr_nb;
+	void *ssr;
 };
 
 struct qcom_swrm_data {
@@ -370,6 +375,11 @@ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
 static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 				  u32 *val)
 {
+	if (READ_ONCE(ctrl->lpass_down)) {
+		*val = 0;
+		return SDW_CMD_FAIL_OTHER;
+	}
+
 	*val = readl(ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -377,6 +387,9 @@ static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 static int qcom_swrm_cpu_reg_write(struct qcom_swrm_ctrl *ctrl, int reg,
 				   int val)
 {
+	if (READ_ONCE(ctrl->lpass_down))
+		return SDW_CMD_FAIL_OTHER;
+
 	writel(val, ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -1547,6 +1560,31 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
 DEFINE_SHOW_ATTRIBUTE(swrm_reg);
 #endif
 
+static int qcom_swrm_ssr_notify(struct notifier_block *nb,
+				unsigned long action, void *data)
+{
+	struct qcom_swrm_ctrl *ctrl = container_of(nb, struct qcom_swrm_ctrl,
+						   ssr_nb);
+
+	/*
+	 * The clock votes are lost with the ADSP and are not restored when it
+	 * comes back, so the bus stays unusable until it is probed again.
+	 */
+	if (action == QCOM_SSR_BEFORE_SHUTDOWN) {
+		WRITE_ONCE(ctrl->lpass_down, true);
+		dev_warn(ctrl->dev, "ADSP stopped, bus disabled\n");
+	}
+
+	return NOTIFY_OK;
+}
+
+static void qcom_swrm_ssr_unregister(void *data)
+{
+	struct qcom_swrm_ctrl *ctrl = data;
+
+	qcom_unregister_ssr_notifier(ctrl->ssr, &ctrl->ssr_nb);
+}
+
 static int qcom_swrm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1609,6 +1647,18 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
+	ctrl->ssr_nb.notifier_call = qcom_swrm_ssr_notify;
+	ctrl->ssr = qcom_register_ssr_notifier("lpass", &ctrl->ssr_nb);
+	if (IS_ERR(ctrl->ssr)) {
+		ret = PTR_ERR(ctrl->ssr);
+		goto err_clk;
+	}
+	if (ctrl->ssr) {
+		ret = devm_add_action_or_reset(dev, qcom_swrm_ssr_unregister, ctrl);
+		if (ret)
+			goto err_clk;
+	}
+
 	mutex_init(&ctrl->port_lock);
 	init_completion(&ctrl->broadcast);
 	init_completion(&ctrl->enumeration);
@@ -1724,6 +1774,9 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret;
 
+	if (READ_ONCE(ctrl->lpass_down))
+		return -ENODEV;
+
 	if (ctrl->wake_irq > 0) {
 		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
 			disable_irq_nosync(ctrl->wake_irq);
@@ -1790,6 +1843,9 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret;
 
+	if (READ_ONCE(ctrl->lpass_down))
+		goto gate;
+
 	swrm_wait_for_wr_fifo_done(ctrl);
 	if (!ctrl->clock_stop_not_supported) {
 		/* Mask bus clash interrupt */
@@ -1814,6 +1870,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 		}
 	}
 
+gate:
 	disable_irq(ctrl->irq);
 	clk_disable_unprepare(ctrl->hclk);
 
