@@ -41,7 +41,9 @@ static const unsigned int float_vol_db_lookup[] = {
 0x02061b89, 0x028c423f, 0x03352529, 0x0409c2b0, 0x05156d68,
 0x06666666, 0x080e9f96, 0x0a24b062, 0x0cc509ab, 0x10137987,
 0x143d1362, 0x197a967f, 0x2013739e, 0x28619ae9, 0x32d64617,
-0x40000000
+0x40000000,
+/* above 0 dB: +2, +4 and +6 dB */
+0x50923be0, 0x656ead05, 0x7fffffff
 };
 
 struct tas2562_data {
@@ -60,6 +62,7 @@ struct tas2562_data {
 	struct mutex pwr_lock;
 	struct delayed_work fault_work;
 	unsigned int recoveries;
+	unsigned int dvc_fixes;
 	bool first_check;
 };
 
@@ -361,6 +364,17 @@ static int tas2562_set_dai_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	return 0;
 }
 
+/*
+ * The volume is one 32-bit coefficient: write it in a single transfer.
+ * Byte by byte, the amplifier can end up with a corrupt value, even mute.
+ */
+static int tas2562_write_dvc(struct tas2562_data *tas2562)
+{
+	__be32 val = cpu_to_be32(float_vol_db_lookup[tas2562->volume_lvl / 2]);
+
+	return regmap_bulk_write(tas2562->regmap, TAS2562_DVC_CFG1, &val, sizeof(val));
+}
+
 static int tas2562_update_pwr_ctrl(struct tas2562_data *tas2562)
 {
 	struct snd_soc_component *component = tas2562->component;
@@ -378,6 +392,7 @@ static int tas2562_update_pwr_ctrl(struct tas2562_data *tas2562)
 					    TAS2562_MODE_MASK, val);
 	if (ret >= 0 && val == TAS2562_ACTIVE) {
 		tas2562->recoveries = 0;
+		tas2562->dvc_fixes = 0;
 		tas2562->first_check = true;
 		mod_delayed_work(system_wq, &tas2562->fault_work,
 				 msecs_to_jiffies(TAS2562_FAULT_FIRST_MS));
@@ -388,31 +403,42 @@ static int tas2562_update_pwr_ctrl(struct tas2562_data *tas2562)
 }
 
 /*
- * The amplifier shuts itself down on a fault and stays silent. The register
- * cache still says it is active, so nothing would ever power it up again.
+ * The amplifier shuts itself down on a fault, such as a missing TDM clock, and
+ * stays silent until something powers it up again.
  */
 static void tas2562_fault_work(struct work_struct *work)
 {
 	struct tas2562_data *tas2562 = container_of(to_delayed_work(work),
 						    struct tas2562_data, fault_work);
 	struct regmap *map = tas2562->regmap;
-	unsigned int hw, ltch0, ltch1, cached, dvc, pb;
+	unsigned int hw, ltch0, ltch1, want, val;
+	__be32 raw;
 
 	mutex_lock(&tas2562->pwr_lock);
 	if (!tas2562->dac_powered || !tas2562->unmuted)
 		goto out;
 
-	if (regmap_read_bypassed(map, TAS2562_PWR_CTRL, &hw) ||
-	    regmap_read_bypassed(map, TAS2562_INT_LTCH0, &ltch0) ||
-	    regmap_read_bypassed(map, TAS2562_INT_LTCH1, &ltch1) ||
-	    regmap_read_bypassed(map, TAS2562_PB_CFG1, &pb) ||
-	    regmap_read_bypassed(map, TAS2562_DVC_CFG1, &dvc))
+	/* These registers are volatile, so the reads reach the hardware */
+	if (regmap_read(map, TAS2562_PWR_CTRL, &hw) ||
+	    regmap_read(map, TAS2562_INT_LTCH0, &ltch0) ||
+	    regmap_read(map, TAS2562_INT_LTCH1, &ltch1) ||
+	    regmap_bulk_read(map, TAS2562_DVC_CFG1, &raw, sizeof(raw)))
 		goto out;
 
+	val = be32_to_cpu(raw);
+	want = float_vol_db_lookup[tas2562->volume_lvl / 2];
+
 	if (tas2562->first_check)
-		dev_info(tas2562->dev, "on: pwr %#x latched %#x %#x pb %#x dvc %#x\n",
-			 hw, ltch0, ltch1, pb, dvc);
+		dev_info(tas2562->dev, "on: pwr %#x latched %#x %#x volume %#x (want %#x)\n",
+			 hw, ltch0, ltch1, val, want);
 	tas2562->first_check = false;
+
+	if (val != want && tas2562->dvc_fixes < TAS2562_MAX_RECOVERIES) {
+		tas2562->dvc_fixes++;
+		dev_warn(tas2562->dev, "volume was %#x instead of %#x, fix %u\n",
+			 val, want, tas2562->dvc_fixes);
+		tas2562_write_dvc(tas2562);
+	}
 
 	if ((hw & TAS2562_MODE_MASK) != TAS2562_ACTIVE) {
 		/* Over-current or over-temperature: a single retry, no more */
@@ -428,8 +454,8 @@ static void tas2562_fault_work(struct work_struct *work)
 		regmap_update_bits(map, TAS2562_INT_CFG, TAS2562_INT_CLR_LTCH,
 				   TAS2562_INT_CLR_LTCH);
 		regmap_update_bits(map, TAS2562_INT_CFG, TAS2562_INT_CLR_LTCH, 0);
-		if (!regmap_read(map, TAS2562_PWR_CTRL, &cached))
-			regmap_write(map, TAS2562_PWR_CTRL, cached);
+		regmap_update_bits(map, TAS2562_PWR_CTRL, TAS2562_MODE_MASK,
+				   TAS2562_ACTIVE);
 	}
 
 	mod_delayed_work(system_wq, &tas2562->fault_work,
@@ -488,6 +514,11 @@ static int tas2562_resume(struct snd_soc_component *component)
 
 	regcache_cache_only(tas2562->regmap, false);
 
+	/* The volume is volatile, so the cache does not restore it */
+	mutex_lock(&tas2562->pwr_lock);
+	tas2562_write_dvc(tas2562);
+	mutex_unlock(&tas2562->pwr_lock);
+
 	return regcache_sync(tas2562->regmap);
 }
 #else
@@ -545,45 +576,22 @@ static int tas2562_volume_control_put(struct snd_kcontrol *kcontrol,
 {
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct tas2562_data *tas2562 = snd_soc_component_get_drvdata(component);
-	int ret, index;
-	u32 reg_val;
+	long lvl = ucontrol->value.integer.value[0];
+	int ret;
 
-	if (tas2562->volume_lvl == ucontrol->value.integer.value[0])
-		return 0;
-
-	index = ucontrol->value.integer.value[0] / 2;
-	if (index < 0 || index >= ARRAY_SIZE(float_vol_db_lookup))
+	if (lvl < 0 || lvl / 2 >= ARRAY_SIZE(float_vol_db_lookup))
 		return -EINVAL;
 
-	reg_val = float_vol_db_lookup[index];
+	mutex_lock(&tas2562->pwr_lock);
+	if (tas2562->volume_lvl == lvl) {
+		mutex_unlock(&tas2562->pwr_lock);
+		return 0;
+	}
+	tas2562->volume_lvl = lvl;
+	ret = tas2562_write_dvc(tas2562);
+	mutex_unlock(&tas2562->pwr_lock);
 
-	/*
-	 * The device applies the 32-bit coefficient to the playback path on
-	 * the write to DVC_CFG4 (the LSB, book 0 page 2 reg 0x0F), so the
-	 * bytes must be written MSB first and DVC_CFG4 last. Writing CFG4
-	 * first latches a mix of the previous coefficient's upper bytes and
-	 * the new LSB instead of the requested value.
-	 */
-	ret = snd_soc_component_write(component, TAS2562_DVC_CFG1,
-				      ((reg_val >> 24) & 0xff));
-	if (ret)
-		return ret;
-	ret = snd_soc_component_write(component, TAS2562_DVC_CFG2,
-				      ((reg_val >> 16) & 0xff));
-	if (ret)
-		return ret;
-	ret = snd_soc_component_write(component, TAS2562_DVC_CFG3,
-				      ((reg_val >> 8) & 0xff));
-	if (ret)
-		return ret;
-	ret = snd_soc_component_write(component, TAS2562_DVC_CFG4,
-				      (reg_val & 0xff));
-	if (ret)
-		return ret;
-
-	tas2562->volume_lvl = ucontrol->value.integer.value[0];
-
-	return 1;
+	return ret < 0 ? ret : 1;
 }
 
 /* Digital Volume Control. From 0 dB to -110 dB in 1 dB steps */
@@ -602,7 +610,7 @@ static const struct snd_kcontrol_new vsense_switch =
 static const struct snd_kcontrol_new tas2562_snd_controls[] = {
 	SOC_SINGLE_TLV("Amp Gain Volume", TAS2562_PB_CFG1, 1, 0x1c, 0,
 		       tas2562_dac_tlv),
-	SOC_SINGLE_EXT_TLV("Digital Volume Control", TAS2562_DVC_CFG1, 0, 110, 0,
+	SOC_SINGLE_EXT_TLV("Digital Volume Control", TAS2562_DVC_CFG1, 0, 117, 0,
 			   tas2562_volume_control_get, tas2562_volume_control_put,
 			   dvc_tlv),
 };
@@ -720,19 +728,29 @@ static const struct regmap_range_cfg tas2562_ranges[] = {
 };
 
 static const struct reg_default tas2562_reg_defaults[] = {
-	{ TAS2562_PAGE_CTRL, 0x00 },
-	{ TAS2562_SW_RESET, 0x00 },
-	{ TAS2562_PWR_CTRL, 0x0e },
 	{ TAS2562_PB_CFG1, 0x20 },
 	{ TAS2562_TDM_CFG0, 0x09 },
 	{ TAS2562_TDM_CFG1, 0x02 },
-	{ TAS2562_DVC_CFG1, 0x40 },
-	{ TAS2562_DVC_CFG2, 0x40 },
-	{ TAS2562_DVC_CFG3, 0x00 },
-	{ TAS2562_DVC_CFG4, 0x00 },
 };
 
+static bool tas2562_volatile_reg(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case TAS2562_PAGE_CTRL:
+	case TAS2562_SW_RESET:
+	case TAS2562_PWR_CTRL:
+	case TAS2562_INT_LTCH0:
+	case TAS2562_INT_LTCH1:
+	case TAS2562_INT_CFG:
+	case TAS2562_DVC_CFG1 ... TAS2562_DVC_CFG4:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static const struct regmap_config tas2562_regmap_config = {
+	.volatile_reg = tas2562_volatile_reg,
 	.reg_bits = 8,
 	.val_bits = 8,
 
@@ -822,7 +840,6 @@ static int tas2562_probe(struct i2c_client *client)
 	data->dev = &client->dev;
 	data->model_id = (uintptr_t)i2c_get_match_data(client);
 	/* Register default is 0x40400000, this is closest */
-	data->volume_lvl = (ARRAY_SIZE(float_vol_db_lookup) - 1) * 2;
 
 	tas2562_parse_dt(data);
 
@@ -836,6 +853,8 @@ static int tas2562_probe(struct i2c_client *client)
 	dev_set_drvdata(&client->dev, data);
 
 	mutex_init(&data->pwr_lock);
+	/* 0 dB, the reset value */
+	data->volume_lvl = 110;
 	INIT_DELAYED_WORK(&data->fault_work, tas2562_fault_work);
 	ret = devm_add_action(dev, tas2562_cancel_fault_work, data);
 	if (ret)
