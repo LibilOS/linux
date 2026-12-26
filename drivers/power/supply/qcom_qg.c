@@ -79,6 +79,8 @@
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68	/* 2-byte, mAh */
 
 #define QG_OCV_STALE_SECS		180
+/* Without a fresh OCV, let the reported capacity move 1% in this time */
+#define QG_CAP_STEP_SECS		30
 
 struct qcom_qg {
 	struct device *dev;
@@ -98,6 +100,8 @@ struct qcom_qg {
 	int ibat_ua;
 	unsigned int ocv_uv;
 	time64_t ocv_time;
+	int cap;		/* last reported capacity, -1 if none */
+	time64_t cap_time;
 	bool batt_present;
 };
 
@@ -308,10 +312,39 @@ static int qg_update_ocv(struct qcom_qg *qg)
 	return 0;
 }
 
+/*
+ * The hardware only measures the OCV while the system sleeps. When the last
+ * one is old, estimate it from the loaded voltage and the battery resistance.
+ */
+static int qg_estimate_ocv(struct qcom_qg *qg, unsigned int *ocv_uv)
+{
+	int r_uohm = qg->batt_info->factory_internal_resistance_uohm;
+	unsigned int vbat_uv;
+	int ibat_ua, ret;
+
+	if (r_uohm <= 0)
+		return -ENODATA;
+
+	ret = qg_read_vbat(qg, &vbat_uv);
+	if (ret)
+		return ret;
+
+	ret = qg_read_ibat(qg, &ibat_ua);
+	if (ret)
+		return ret;
+
+	/* ibat is negative while discharging */
+	*ocv_uv = vbat_uv - (int)div_s64((s64)ibat_ua * r_uohm, 1000000);
+	return 0;
+}
+
 static int qg_get_capacity(struct qcom_qg *qg, int *capacity)
 {
+	unsigned int ocv_uv;
+	bool estimated = false;
 	int temp_decidegc;
-	int cap, ret;
+	time64_t now;
+	int cap, step, ret;
 
 	if (!qg->batt_info)
 		return -ENODATA;
@@ -327,12 +360,34 @@ static int qg_get_capacity(struct qcom_qg *qg, int *capacity)
 	if (ret)
 		temp_decidegc = 250; /* default 25.0 degC */
 
-	cap = power_supply_batinfo_ocv2cap(qg->batt_info, qg->ocv_uv,
-					   temp_decidegc);
+	ocv_uv = qg->ocv_uv;
+	if (!qg_ocv_valid(qg) && !qg_estimate_ocv(qg, &ocv_uv))
+		estimated = true;
+
+	/* The capacity tables are looked up in whole degrees Celsius */
+	cap = power_supply_batinfo_ocv2cap(qg->batt_info, ocv_uv,
+					   temp_decidegc / 10);
 	if (cap < 0)
 		return cap;
 
-	*capacity = clamp(cap, 0, 100);
+	cap = clamp(cap, 0, 100);
+	now = ktime_get_boottime_seconds();
+
+	guard(mutex)(&qg->lock);
+
+	if (estimated && qg->cap >= 0) {
+		/* Load changes make the estimate jump; follow it slowly */
+		step = min_t(time64_t, div_s64(now - qg->cap_time,
+					       QG_CAP_STEP_SECS), 100);
+		if (step > 0 || cap == qg->cap)
+			qg->cap_time = now;
+		qg->cap = clamp(cap, qg->cap - step, qg->cap + step);
+	} else {
+		qg->cap = cap;
+		qg->cap_time = now;
+	}
+
+	*capacity = qg->cap;
 
 	return 0;
 }
@@ -683,6 +738,7 @@ static int qcom_qg_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "Failed to read PON OCV");
 
 	qg->ocv_time = ktime_get_seconds();
+	qg->cap = -1;
 
 	ret = qg_read_vbat(qg, &qg->vbat_uv);
 	if (ret)
