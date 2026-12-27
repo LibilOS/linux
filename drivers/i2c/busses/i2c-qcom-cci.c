@@ -5,6 +5,7 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/i2c.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -127,6 +128,7 @@ struct cci {
 	const struct cci_data *data;
 	struct clk_bulk_data *clocks;
 	int nclocks;
+	struct icc_path *icc[2];
 	struct cci_master master[NUM_MASTERS];
 };
 
@@ -461,14 +463,35 @@ static const struct i2c_algorithm cci_algo = {
 	.functionality = cci_func,
 };
 
+/*
+ * CAMNOC AXI only starts while the multimedia NoC is up. CAMSS or the display
+ * usually keep it so, but a lens can be moved with both of them off.
+ */
+static void cci_vote_noc(struct cci *cci, u32 peak)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cci->icc); i++)
+		icc_set_bw(cci->icc[i], 0, peak);
+}
+
 static int cci_enable_clocks(struct cci *cci)
 {
-	return clk_bulk_prepare_enable(cci->nclocks, cci->clocks);
+	int ret;
+
+	cci_vote_noc(cci, MBps_to_icc(1));
+
+	ret = clk_bulk_prepare_enable(cci->nclocks, cci->clocks);
+	if (ret)
+		cci_vote_noc(cci, 0);
+
+	return ret;
 }
 
 static void cci_disable_clocks(struct cci *cci)
 {
 	clk_bulk_disable_unprepare(cci->nclocks, cci->clocks);
+	cci_vote_noc(cci, 0);
 }
 
 static int __maybe_unused cci_suspend_runtime(struct device *dev)
@@ -576,6 +599,14 @@ static int cci_probe(struct platform_device *pdev)
 	else if (!ret)
 		return dev_err_probe(dev, -EINVAL, "not enough clocks in DT\n");
 	cci->nclocks = ret;
+
+	/* Optional: both are NULL when the device tree has no interconnects */
+	cci->icc[0] = devm_of_icc_get(dev, "camnoc");
+	cci->icc[1] = devm_of_icc_get(dev, "mnoc");
+	for (i = 0; i < ARRAY_SIZE(cci->icc); i++)
+		if (IS_ERR(cci->icc[i]))
+			return dev_err_probe(dev, PTR_ERR(cci->icc[i]),
+					     "failed to get interconnect\n");
 
 	ret = cci_enable_clocks(cci);
 	if (ret < 0)
