@@ -194,13 +194,6 @@ static int dw9714_probe(struct i2c_client *client)
 		return rval;
 	}
 
-	rval = regulator_bulk_enable(ARRAY_SIZE(dw9714_supplies),
-				    dw9714_dev->supplies);
-	if (rval < 0) {
-		dev_err(&client->dev, "failed to enable regulators: %d\n", rval);
-		return rval;
-	}
-
 	rval = dw9714_power_up(dw9714_dev);
 	if (rval)
 		return dev_err_probe(&client->dev, rval,
@@ -233,8 +226,6 @@ static int dw9714_probe(struct i2c_client *client)
 
 err_cleanup:
 	dw9714_power_down(dw9714_dev);
-	regulator_bulk_disable(ARRAY_SIZE(dw9714_supplies),
-			       dw9714_dev->supplies);
 	v4l2_ctrl_handler_free(&dw9714_dev->ctrls_vcm);
 	media_entity_cleanup(&dw9714_dev->sd.entity);
 
