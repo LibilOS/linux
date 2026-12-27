@@ -222,7 +222,14 @@ static const struct v4l2_ctrl_ops dw9800_ctrl_ops = {
 
 static int dw9800_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	return pm_runtime_resume_and_get(sd->dev);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(sd->dev);
+	/* One failed transfer must not lock the lens until the next boot */
+	if (ret < 0)
+		pm_runtime_set_suspended(sd->dev);
+
+	return ret;
 }
 
 static int dw9800_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
@@ -385,17 +392,16 @@ static int dw9800_suspend(struct device *dev)
 	for (; val >= 0; val -= DW9800_MOVE_STEPS) {
 		ret = dw9800_set_dac(client, val);
 		if (ret) {
-			dev_err(&client->dev, "I2C write fail: %d", ret);
-			return ret;
+			/* Cut the power anyway: that parks the lens too */
+			dev_err(&client->dev, "I2C write fail: %d\n", ret);
+			break;
 		}
 		usleep_range(dw9800_dev->move_delay_us,
 			     dw9800_dev->move_delay_us + 1000);
 	}
 
-	ret = i2c_smbus_write_byte_data(client, DW9800_RING_PD_CONTROL_REG,
-				DW9800_PD_MODE_EN);
-	if (ret < 0)
-		return ret;
+	i2c_smbus_write_byte_data(client, DW9800_RING_PD_CONTROL_REG,
+				  DW9800_PD_MODE_EN);
 
 	usleep_range(DW9800_T_OPR_US, DW9800_T_OPR_US + 100);
 
