@@ -2363,7 +2363,7 @@ static const struct camss_subdev_resources csid_res_7180[] = {
 		},
 		.clock_rate = {
 			{ 0 },
-			{ 240000000, 360000000, 432000000, 600000000 },
+			{ 0 }, /* set by the VFE, from the pixel rate */
 			{ 150000000, 270000000, 360000000 },
 			{ 150000000, 270000000, 360000000, 480000000 },
 		},
@@ -2386,7 +2386,7 @@ static const struct camss_subdev_resources csid_res_7180[] = {
 		},
 		.clock_rate = {
 			{ 0 },
-			{ 240000000, 360000000, 432000000, 600000000 },
+			{ 0 }, /* set by the VFE, from the pixel rate */
 			{ 150000000, 270000000, 360000000 },
 			{ 150000000, 270000000, 360000000, 480000000 },
 		},
@@ -2409,7 +2409,7 @@ static const struct camss_subdev_resources csid_res_7180[] = {
 		},
 		.clock_rate = {
 			{ 0 },
-			{ 240000000, 360000000, 432000000, 600000000 },
+			{ 0 }, /* set by the VFE, from the pixel rate */
 			{ 150000000, 270000000, 360000000 },
 			{ 150000000, 270000000, 360000000, 480000000 },
 		},
