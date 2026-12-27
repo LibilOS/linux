@@ -17,6 +17,7 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 
+#define S5K5E9_ID_TRIES 10
 #define to_s5k5e9(_sd) container_of(_sd, struct s5k5e9, sd)
 
 struct s5k5e9_reg {
@@ -699,6 +700,7 @@ static int s5k5e9_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct s5k5e9 *s5k5e9;
 	struct v4l2_subdev *sd;
+	int tries;
 	int ret;
 
 	s5k5e9 = devm_kzalloc(dev, sizeof(*s5k5e9), GFP_KERNEL);
@@ -759,7 +761,21 @@ static int s5k5e9_probe(struct i2c_client *client)
 	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
 
-	ret = s5k5e9_check_sensor_id(s5k5e9);
+	/*
+	 * The bus and the supplies are shared with another sensor. It can disturb
+	 * the first transfers until its driver takes control of its reset line.
+	 */
+	for (tries = 0; tries < S5K5E9_ID_TRIES; tries++) {
+		ret = s5k5e9_check_sensor_id(s5k5e9);
+		if (!ret)
+			break;
+
+		dev_warn(dev, "no valid id at try %d: %d\n", tries + 1, ret);
+		gpiod_set_value_cansleep(s5k5e9->reset_gpio, 0);
+		msleep(100);
+		gpiod_set_value_cansleep(s5k5e9->reset_gpio, 1);
+		usleep_range(18000, 19000);
+	}
 	if (ret)
 		goto err_power_off;
 
