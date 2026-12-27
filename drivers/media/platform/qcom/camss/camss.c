@@ -4946,8 +4946,9 @@ s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
  */
 u64 camss_link_byte_clock(s64 link_freq, struct csiphy_lanes_cfg *lane_cfg)
 {
+	/* The vendor driver never runs a C-PHY receiver slower than 270 MHz */
 	if (lane_cfg->phy_cfg == V4L2_MBUS_CSI2_CPHY)
-		return div_u64(link_freq * 2, 7);
+		return max_t(u64, div_u64(link_freq * 2, 7), 200000000);
 
 	return link_freq / 4;
 }
