@@ -179,7 +179,50 @@
 	status = "disabled";
 };
 
+&i2c0 {
+	clock-frequency = <400000>;
+
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,pn553", "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupts-extended = <&tlmm 37 IRQ_TYPE_EDGE_RISING>;
+
+		enable-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&nfc_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&qup_i2c0_default {
+	drive-strength = <2>;
+	bias-pull-up;
+};
+
 &tlmm {
+	/* GPIOs 34 to 37 belong to the NFC controller and are free to use here. */
+	gpio-reserved-ranges = <0 4>, <59 4>;
+
+	nfc_default: nfc-default-state {
+		en-dwl-pins {
+			pins = "gpio12", "gpio36";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		int-pins {
+			pins = "gpio37";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+
 	cam_s5k5e9_default: cam-s5k5e9-default-state {
 		rst-pins {
 			pins = "gpio24";
