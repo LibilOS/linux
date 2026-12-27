@@ -115,7 +115,15 @@
 	status = "okay";
 
 	/* S5KGW1 EEPROM @ 0x51 */
-	/* S5KGW1 dw9800 VCM @ 0xC */
+
+	s5kgw1_vcm: dw9800@c {
+		compatible = "dongwoon,dw9800";
+		reg = <0x0c>;
+		vin-supply = <&vreg_l13a_1p8>;
+		vdd-supply = <&wide_afvdd_2p8>;
+		dongwoon,sac-mode = <2>;
+		dongwoon,sac-timing = <0x7e>;
+	};
 
 	s5kgw1@3d {
 		compatible = "samsung,s5kgw1";
@@ -135,6 +143,8 @@
 
 		orientation = <1>;
 		rotation = <270>;
+
+		lens-focus = <&s5kgw1_vcm>;
 
 		port {
 			cam_s5kgw1_ep: endpoint {
