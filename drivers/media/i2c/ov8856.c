@@ -78,6 +78,8 @@
 #define OV8856_TEST_PATTERN_ENABLE	BIT(7)
 #define OV8856_TEST_PATTERN_BAR_SHIFT	2
 
+#define OV8856_ID_TRIES				10
+
 #define NUM_REGS				7
 #define NUM_MODE_REGS				187
 #define NUM_MODE_REGS_2				200
@@ -2374,6 +2376,7 @@ static int ov8856_probe(struct i2c_client *client)
 {
 	struct ov8856 *ov8856;
 	int ret;
+	int tries;
 	bool full_power;
 
 	ov8856 = devm_kzalloc(&client->dev, sizeof(*ov8856), GFP_KERNEL);
@@ -2396,7 +2399,17 @@ static int ov8856_probe(struct i2c_client *client)
 			return ret;
 		}
 
-		ret = ov8856_identify_module(ov8856);
+		/*
+		 * Another sensor in the same bus can disturb the first
+		 * transfers until its driver takes control of its reset line.
+		 */
+		for (tries = 0; tries < OV8856_ID_TRIES; tries++) {
+			ret = ov8856_identify_module(ov8856);
+			if (!ret)
+				break;
+
+			msleep(100);
+		}
 		if (ret) {
 			dev_err(ov8856->dev, "failed to find sensor: %d", ret);
 			goto probe_power_off;
