@@ -3612,15 +3612,13 @@
 			interrupts = <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>;
 			power-domains = <&camcc TITAN_TOP_GDSC>;
 
-			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
-				 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
 				 <&camcc CAM_CC_SOC_AHB_CLK>,
 				 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
 				 <&camcc CAM_CC_CPAS_AHB_CLK>,
 				 <&camcc CAM_CC_CCI_0_CLK>,
 				 <&camcc CAM_CC_CCI_0_CLK_SRC>;
-			clock-names = "gcc_hf_axi",
-				      "camnoc_axi",
+			clock-names = "camnoc_axi",
 				      "soc_ahb",
 				      "slow_ahb_src",
 				      "cpas_ahb",
@@ -3656,15 +3654,13 @@
 			interrupts = <GIC_SPI 462 IRQ_TYPE_EDGE_RISING>;
 			power-domains = <&camcc TITAN_TOP_GDSC>;
 
-			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
-				<&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
 				<&camcc CAM_CC_SOC_AHB_CLK>,
 				<&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
 				<&camcc CAM_CC_CPAS_AHB_CLK>,
 				<&camcc CAM_CC_CCI_1_CLK>,
 				<&camcc CAM_CC_CCI_1_CLK_SRC>;
-			clock-names = "gcc_hf_axi",
-				"camnoc_axi",
+			clock-names = "camnoc_axi",
 				"soc_ahb",
 				"slow_ahb_src",
 				"cpas_ahb",
