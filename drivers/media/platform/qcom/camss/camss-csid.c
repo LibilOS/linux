@@ -560,8 +560,10 @@ static int csid_set_clock_rates(struct csid_device *csid)
 		if (!strcmp(clock->name, "csi0") ||
 		    !strcmp(clock->name, "csi1") ||
 		    !strcmp(clock->name, "csi2") ||
-		    !strcmp(clock->name, "csi3")) {
-			u64 min_rate = link_freq / 4;
+		    !strcmp(clock->name, "csi3") ||
+		    (csid->camss->res->version == CAMSS_7180 &&
+		     strstr(clock->name, "cphy_rx"))) {
+			u64 min_rate = camss_link_byte_clock(link_freq, lane_cfg);
 			long rate;
 
 			camss_add_clock_margin(&min_rate);

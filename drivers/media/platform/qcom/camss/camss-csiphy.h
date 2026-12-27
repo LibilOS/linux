@@ -95,6 +95,8 @@ struct csiphy_device_regs {
 	int lane_array_size;
 	u32 offset;
 	u32 common_status_offset;
+	const struct csiphy_lane_regs *lane_regs_3ph;
+	int lane_array_size_3ph;
 };
 
 struct csiphy_device {
@@ -104,6 +106,7 @@ struct csiphy_device {
 	struct media_pad pads[MSM_CSIPHY_PADS_NUM];
 	void __iomem *base;
 	void __iomem *base_clk_mux;
+	void __iomem *ppi;
 	u32 irq;
 	char irq_name[30];
 	struct camss_clock *clock;

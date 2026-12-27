@@ -23,6 +23,7 @@
 #include "camss.h"
 
 #define MSM_CSIPHY_NAME "msm_csiphy"
+#define CSIPHY_PPI_SIZE 0x200
 
 static const struct csiphy_format_info formats_8x16[] = {
 	{ MEDIA_BUS_FMT_UYVY8_1X16, 8 },
@@ -152,7 +153,8 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 		struct camss_clock *clock = &csiphy->clock[i];
 
 		if (csiphy->rate_set[i]) {
-			u64 min_rate = link_freq / 4;
+			u64 min_rate = camss_link_byte_clock(link_freq,
+							     &csiphy->cfg.csi2->lane_cfg);
 			long round_rate;
 
 			camss_add_clock_margin(&min_rate);
@@ -583,6 +585,7 @@ int msm_csiphy_subdev_init(struct camss *camss,
 {
 	struct device *dev = camss->dev;
 	struct platform_device *pdev = to_platform_device(dev);
+	struct resource *r;
 	int i, j;
 	int ret;
 
@@ -611,6 +614,15 @@ int msm_csiphy_subdev_init(struct camss *camss,
 			return PTR_ERR(csiphy->base_clk_mux);
 	} else {
 		csiphy->base_clk_mux = NULL;
+	}
+
+	/* The PPI bridges sit next to each other, one per PHY */
+	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ppi");
+	if (r && resource_size(r) >= (id + 1) * CSIPHY_PPI_SIZE) {
+		csiphy->ppi = devm_ioremap(dev, r->start + id * CSIPHY_PPI_SIZE,
+					   CSIPHY_PPI_SIZE);
+		if (!csiphy->ppi)
+			return -ENOMEM;
 	}
 
 	/* Interrupt */

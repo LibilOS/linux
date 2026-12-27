@@ -4940,6 +4940,19 @@ s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
 }
 
 /*
+ * camss_link_byte_clock - Slowest receiver clock that keeps up with a lane
+ *
+ * D-PHY lanes deliver 8 bits per cycle, C-PHY trios one 7 symbol word.
+ */
+u64 camss_link_byte_clock(s64 link_freq, struct csiphy_lanes_cfg *lane_cfg)
+{
+	if (lane_cfg->phy_cfg == V4L2_MBUS_CSI2_CPHY)
+		return div_u64(link_freq * 2, 7);
+
+	return link_freq / 4;
+}
+
+/*
  * camss_get_pixel_clock - Get pixel clock rate from sensor
  * @entity: Media entity in the current pipeline
  * @pixel_clock: Received pixel clock value
