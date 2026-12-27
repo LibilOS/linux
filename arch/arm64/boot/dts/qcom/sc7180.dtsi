@@ -3476,7 +3476,8 @@
 				  <0 0xac68000 0 0x1000>,
 				  <0 0xacaf000 0 0x4000>,
 				  <0 0xacb6000 0 0x4000>,
-				  <0 0xacc4000 0 0x4000>;
+				  <0 0xacc4000 0 0x4000>,
+				  <0 0xace0000 0 0x800>;
 
 			reg-names = "csid0",
 						"csid1",
@@ -3487,7 +3488,8 @@
 						"csiphy3",
 						"vfe0",
 						"vfe1",
-						"vfe_lite";
+						"vfe_lite",
+						"ppi";
 
 			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
 					 <&camcc CAM_CC_CPAS_AHB_CLK>,

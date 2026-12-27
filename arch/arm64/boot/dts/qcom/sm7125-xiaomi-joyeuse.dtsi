@@ -6,6 +6,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/media/video-interfaces.h>
 #include "sm7125-xiaomi-common.dtsi"
 
 / {
@@ -34,6 +35,28 @@
 		vin-supply = <&vreg_s5a_2p0>;
 	};
 
+	wide_avdd_2p8: regulator-wide-avdd-2p8 {
+		compatible = "regulator-fixed";
+		regulator-name = "wide_avdd_2p8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <100>;
+		enable-active-high;
+		gpio = <&pm6150l_gpios 9 0>;
+		vin-supply = <&vreg_bob>;
+	};
+
+	wide_dvdd_1p05: regulator-wide-dvdd-1p05 {
+		compatible = "regulator-fixed";
+		regulator-name = "wide_dvdd_1p05";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		regulator-enable-ramp-delay = <100>;
+		enable-active-high;
+		gpio = <&tlmm 42 0>;
+		vin-supply = <&vreg_s8c_1p3>;
+	};
+
 	wide_afvdd_2p8: regulator-wide-afvdd-2p8 {
 		compatible = "regulator-fixed";
 		regulator-name = "wide_afvdd_2p8";
@@ -55,6 +78,14 @@
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		port@1 {
+			csiphy1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&cam_s5kgw1_ep>;
+			};
+		};
 
 		port@2 {
 			csiphy2_ep: endpoint {
@@ -85,7 +116,35 @@
 
 	/* S5KGW1 EEPROM @ 0x51 */
 	/* S5KGW1 dw9800 VCM @ 0xC */
-	/* S5KGW1 @ 0x3D */
+
+	s5kgw1@3d {
+		compatible = "samsung,s5kgw1";
+		reg = <0x3d>;
+
+		vio-supply = <&vreg_l13a_1p8>;
+		vana-supply = <&wide_avdd_2p8>;
+		vdig-supply = <&wide_dvdd_1p05>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_s5kgw1_default>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_s5kgw1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <528000000 600000000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
 };
 
 &cci0_i2c1 {
@@ -233,6 +292,22 @@
 
 		mclk2-pins {
 			pins = "gpio15";
+			function = "cam_mclk";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	cam_s5kgw1_default: cam-s5kgw1-default-state {
+		rst-pins {
+			pins = "gpio25";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		mclk1-pins {
+			pins = "gpio14";
 			function = "cam_mclk";
 			drive-strength = <2>;
 			bias-disable;
