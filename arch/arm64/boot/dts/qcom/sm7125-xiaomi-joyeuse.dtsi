@@ -149,7 +149,7 @@
 		pinctrl-0 = <&cam_s5kgw1_default>;
 
 		orientation = <1>;
-		rotation = <270>;
+		rotation = <90>;
 
 		lens-focus = <&s5kgw1_vcm>;
 
