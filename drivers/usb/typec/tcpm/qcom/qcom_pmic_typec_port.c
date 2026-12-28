@@ -178,6 +178,7 @@ struct pmic_typec_port {
 
 	int				cc;
 	bool				debouncing_cc;
+	bool				missed_cc;
 	struct delayed_work		cc_debounce_dwork;
 
 	spinlock_t			lock;	/* Register atomicity */
@@ -224,10 +225,17 @@ static void qcom_pmic_typec_port_cc_debounce(struct work_struct *work)
 	struct pmic_typec_port *pmic_typec_port =
 		container_of(work, struct pmic_typec_port, cc_debounce_dwork.work);
 	unsigned long flags;
+	bool missed;
 
 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
 	pmic_typec_port->debouncing_cc = false;
+	missed = pmic_typec_port->missed_cc;
+	pmic_typec_port->missed_cc = false;
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+
+	/* The interrupt is an edge: nobody else will look at CC again */
+	if (missed && pmic_typec_port->tcpm_port)
+		tcpm_cc_change(pmic_typec_port->tcpm_port);
 
 	dev_dbg(pmic_typec_port->dev, "Debounce cc complete\n");
 }
@@ -256,7 +264,9 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 		break;
 	case PMIC_TYPEC_CC_STATE_IRQ:
 	case PMIC_TYPEC_ATTACH_DETACH_IRQ:
-		if (!pmic_typec_port->debouncing_cc)
+		if (pmic_typec_port->debouncing_cc)
+			pmic_typec_port->missed_cc = true;
+		else
 			cc_change = true;
 		break;
 	}
@@ -366,6 +376,7 @@ static int qcom_pmic_typec_port_get_cc(struct tcpc_dev *tcpc,
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	struct device *dev = pmic_typec_port->dev;
 	unsigned int misc, val;
+	unsigned long flags;
 	bool attached;
 	int ret = 0;
 
@@ -376,10 +387,15 @@ static int qcom_pmic_typec_port_get_cc(struct tcpc_dev *tcpc,
 
 	attached = !!(misc & CC_ATTACHED);
 
+	spin_lock_irqsave(&pmic_typec_port->lock, flags);
 	if (pmic_typec_port->debouncing_cc) {
+		/* TCPM drops the event on error, have it look again later */
+		pmic_typec_port->missed_cc = true;
 		ret = -EBUSY;
-		goto done;
 	}
+	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+	if (ret)
+		goto done;
 
 	*cc1 = TYPEC_CC_OPEN;
 	*cc2 = TYPEC_CC_OPEN;
